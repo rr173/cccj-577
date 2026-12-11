@@ -27,6 +27,29 @@ class Obj(Base):  # pylint: disable=too-few-public-methods
     pack_id = Column(Integer, nullable=False)  # integer ID of the pack in which this entry is stored
 
 
+class DigestAlias(Base):  # pylint: disable=too-few-public-methods
+    """Mapping from a legacy digest key (e.g. SHA-1) to the canonical key (e.g. SHA-256).
+
+    Populated by the digest upgrade; legacy keys remain readable forever through
+    this table even after the main ``db_object.hashkey`` column has been rewritten
+    to the new digest.
+    """
+
+    __tablename__ = 'digest_alias'
+
+    old_hashkey = Column(String, primary_key=True)
+    canonical_hashkey = Column(String, nullable=False, index=True)
+
+
+class DigestState(Base):  # pylint: disable=too-few-public-methods
+    """Small key/value table recording the state of a digest upgrade."""
+
+    __tablename__ = 'digest_state'
+
+    key = Column(String, primary_key=True)
+    value = Column(String, nullable=False)
+
+
 def get_session(path: Path, create: bool = False) -> Session:
     """Return a new session to connect to the pack-index SQLite DB.
 
@@ -58,6 +81,10 @@ def get_session(path: Path, create: bool = False) -> Session:
         # Docs on WAL: https://www.sqlite.org/wal.html
         cursor = dbapi_connection.cursor()
         cursor.execute('PRAGMA journal_mode=wal;')
+        # Wait up to 30s for the SQLite write lock instead of failing immediately
+        # when another process (e.g. the digest upgrade's atomic catalog switch
+        # or a concurrent pack commit) holds it.
+        cursor.execute('PRAGMA busy_timeout=30000;')
         cursor.close()
 
     # For this binding, see background on

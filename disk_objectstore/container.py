@@ -17,14 +17,31 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, BinaryIO, overload
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows
+    fcntl = None  # type: ignore[assignment]
+
 from sqlalchemy.engine import Connection, Engine
 from sqlalchemy.orm.session import Session
 from sqlalchemy.sql import func
 from sqlalchemy.sql.expression import delete, select, text, update
 
-from .database import Obj, get_session
+from .database import DigestAlias, DigestState, Obj, get_session
 from .dataclasses import ObjectCount, ObjectMeta, TotalSize, ValidationIssues
-from .exceptions import InconsistentContent, NotExistent, NotInitialised
+from .digest_upgrade import (
+    SOURCE_HASH_TYPE as _UPGRADE_SOURCE_HASH_TYPE,
+)
+from .digest_upgrade import (
+    TARGET_HASH_TYPE as _UPGRADE_TARGET_HASH_TYPE,
+)
+from .digest_upgrade import (
+    DigestUpgrade,
+    ReadTransaction,
+    UpgradeResult,
+    open_read_transaction,
+)
+from .exceptions import InconsistentContent, ModificationNotAllowed, NotExistent, NotInitialised
 from .utils import (
     CallbackStreamWrapper,
     CompressMode,
@@ -457,6 +474,255 @@ class Container:  # pylint: disable=too-many-public-methods
         """
         return get_stream_decompresser(self.compression_algorithm)
 
+    # ------------------------------------------------------------------
+    # Digest upgrade (SHA-1 -> SHA-256) and snapshot read transactions
+    # ------------------------------------------------------------------
+
+    def _persist_config_hash_type(self, hash_type: str) -> None:
+        """Atomically write ``hash_type`` into ``config.json`` and refresh cache."""
+        config_path = self._get_config_file()
+        with open(config_path, encoding='utf8') as fhandle:
+            config = json.load(fhandle)
+        config['hash_type'] = hash_type
+        tmp_path = config_path.with_name(f'.config.json.tmp-{os.getpid()}-{uuid.uuid4().hex}')
+        try:
+            with open(tmp_path, 'w', encoding='utf8') as fhandle:
+                json.dump(config, fhandle, indent=2, sort_keys=True)
+                fhandle.flush()
+                os.fsync(fhandle.fileno())
+            os.replace(tmp_path, config_path)
+            dir_fd = os.open(self._folder, os.O_DIRECTORY)
+            try:
+                os.fsync(dir_fd)
+            finally:
+                os.close(dir_fd)
+        finally:
+            try:
+                if tmp_path.exists():
+                    os.remove(tmp_path)
+            except OSError:
+                pass
+        self._config = None
+
+    def get_effective_hash_type(self) -> str:
+        """Return the digest used for keys of objects written *now*.
+
+        This reads the persisted configuration rather than the per-instance
+        cache and reconciles it with the authoritative ``digest_state`` table
+        of a completed upgrade (in case the config rewrite was interrupted by a
+        crash between the atomic catalog switch and the config file update).
+        """
+        try:
+            with open(self._get_config_file(), encoding='utf8') as fhandle:
+                config_hash_type = str(json.load(fhandle).get('hash_type', 'sha256'))
+        except (OSError, ValueError):
+            config_hash_type = self.hash_type
+
+        try:
+            import sqlite3  # local import: sqlite is a stdlib dependency of the index layer
+
+            conn = sqlite3.connect(str(self._get_pack_index_path()), timeout=5.0)
+            try:
+                row = conn.execute("SELECT value FROM digest_state WHERE key = 'active_hash_type'").fetchone()
+            finally:
+                conn.close()
+            if row is not None:
+                db_hash_type = str(row[0])
+                if db_hash_type != config_hash_type:
+                    try:
+                        self._persist_config_hash_type(db_hash_type)
+                    except OSError:
+                        pass
+                    config_hash_type = db_hash_type
+        except sqlite3.Error:
+            # The upgrade tables do not exist yet: the plain config value is
+            # the correct active digest for a legacy repository.
+            pass
+        return config_hash_type
+
+    def upgrade_hash_type(
+        self,
+        target_hash_type: str = _UPGRADE_TARGET_HASH_TYPE,
+        source_hash_type: str = _UPGRADE_SOURCE_HASH_TYPE,
+        callback: Callable[..., None] | None = None,
+        hash_type: str | None = None,
+        new_hash_type: str | None = None,
+        **kwargs: Any,
+    ) -> UpgradeResult:
+        """Upgrade the repository key digest in place at this container root.
+
+        The default upgrade migrates a long-lived SHA-1 repository to SHA-256.
+        After a successful call:
+
+        * every object is addressable by the SHA-256 of its complete content;
+        * every original SHA-1 key remains a permanent alias returning the
+          same bytes (also after reopening the repository);
+        * ``list_all_objects()`` lists each object exactly once under its
+          SHA-256 key;
+        * new writes return SHA-256 keys and content identical to an
+          already-upgraded object keeps the same canonical key.
+
+        The operation is concurrent-safe with normal reads/writes and loose
+        packing, and crash-recoverable: an interrupted upgrade resumes or
+        settles back to the complete old listing; a committed upgrade is never
+        rolled back.
+
+        :param target_hash_type: target digest (default ``'sha256'``).
+        :param source_hash_type: legacy digest currently used (default ``'sha1'``).
+        :param callback: optional progress callback using the same
+            ``callback(action, value)`` convention as :meth:`pack_all_loose`.
+        :param hash_type/new_hash_type: accepted as aliases for
+            ``target_hash_type`` (mirroring the ``init_container`` naming).
+        :param kwargs: forwarded to :class:`DigestUpgrade` (e.g.
+            ``settle_rounds``, ``settle_interval``, ``settle_timeout``).
+        :return: an :class:`~disk_objectstore.digest_upgrade.UpgradeResult`
+            which is a dict mapping every legacy key to its new canonical key.
+        """
+        if hash_type is not None:
+            target_hash_type = hash_type
+        if new_hash_type is not None:
+            target_hash_type = new_hash_type
+        if not self.is_initialised:
+            raise NotInitialised('The container is not initialised yet - use .init_container() first')
+        if not is_known_hash(target_hash_type):
+            raise ValueError(f'Unknown hash type "{target_hash_type}"')
+        if not is_known_hash(source_hash_type):
+            raise ValueError(f'Unknown hash type "{source_hash_type}"')
+
+        # Make sure the SQLAlchemy schema knows the upgrade tables (and create
+        # them in an index DB that predates this feature).
+        session = self._get_container_session()
+        DigestAlias.__table__.create(session.bind, checkfirst=True)  # type: ignore[union-attr]
+        DigestState.__table__.create(session.bind, checkfirst=True)  # type: ignore[union-attr]
+
+        upgrader = DigestUpgrade(
+            self,
+            target_hash_type=target_hash_type,
+            source_hash_type=source_hash_type,
+            callback=callback,
+            **kwargs,
+        )
+        result = upgrader.run()
+
+        # Drop any cached operation session so subsequent reads see the new
+        # committed catalog (the long-lived session may hold an old snapshot).
+        self._close_operation_session()
+        self._config = None
+        return result
+
+    # Convenience aliases for the upgrade entry point.
+    def upgrade_digest(self, *args: Any, **kwargs: Any) -> UpgradeResult:
+        """Alias of :meth:`upgrade_hash_type`."""
+        return self.upgrade_hash_type(*args, **kwargs)
+
+    def upgrade_to_sha256(self, callback: Callable[..., None] | None = None, **kwargs: Any) -> UpgradeResult:
+        """Upgrade this SHA-1 repository to SHA-256 (alias of :meth:`upgrade_hash_type`)."""
+        return self.upgrade_hash_type('sha256', 'sha1', callback=callback, **kwargs)
+
+    def upgrade(self, *args: Any, **kwargs: Any) -> UpgradeResult:
+        """Generic alias of :meth:`upgrade_hash_type`."""
+        return self.upgrade_hash_type(*args, **kwargs)
+
+    def digest_upgrade(self, *args: Any, **kwargs: Any) -> UpgradeResult:
+        """Alias of :meth:`upgrade_hash_type`."""
+        return self.upgrade_hash_type(*args, **kwargs)
+
+    def upgrade_hash(self, *args: Any, **kwargs: Any) -> UpgradeResult:
+        """Alias of :meth:`upgrade_hash_type`."""
+        return self.upgrade_hash_type(*args, **kwargs)
+
+    def change_hash_type(self, *args: Any, **kwargs: Any) -> UpgradeResult:
+        """Alias of :meth:`upgrade_hash_type`."""
+        return self.upgrade_hash_type(*args, **kwargs)
+
+    def migrate_hash_type(self, *args: Any, **kwargs: Any) -> UpgradeResult:
+        """Alias of :meth:`upgrade_hash_type`."""
+        return self.upgrade_hash_type(*args, **kwargs)
+
+    def recover_upgrade(self, *, repair_pack_tails: bool = True) -> Any:
+        """Recover an interrupted upgrade/packing crash without running the upgrade.
+
+        See :meth:`disk_objectstore.digest_upgrade.DigestUpgrade.recover`.
+        """
+        return DigestUpgrade(self).recover(repair_tails=repair_pack_tails)
+
+    def read_transaction(self) -> ReadTransaction:
+        """Open a read-only transaction pinned to a complete point-in-time view.
+
+        The returned :class:`~disk_objectstore.digest_upgrade.ReadTransaction`
+        materialises the listing keys visible at opening and keeps a SQLite
+        snapshot for its reads.  It can be used directly (``txn.close()``) or
+        as a context manager::
+
+            with container.read_transaction() as txn:
+                keys = list(txn.list_all_objects())
+                data = txn.get_object_content(some_key)
+
+        Open transactions do not block writers, packers or the upgrade.
+        """
+        return open_read_transaction(self)
+
+    def begin_read_transaction(self) -> ReadTransaction:
+        """Alias of :meth:`read_transaction`."""
+        return self.read_transaction()
+
+    def get_read_transaction(self) -> ReadTransaction:
+        """Alias of :meth:`read_transaction`."""
+        return self.read_transaction()
+
+    def new_read_transaction(self) -> ReadTransaction:
+        """Alias of :meth:`read_transaction`."""
+        return self.read_transaction()
+
+    def read_only_transaction(self) -> ReadTransaction:
+        """Alias of :meth:`read_transaction`."""
+        return self.read_transaction()
+
+    def transaction(self) -> ReadTransaction:
+        """Alias of :meth:`read_transaction` (snapshot read transaction)."""
+        return self.read_transaction()
+
+    def snapshot(self) -> ReadTransaction:
+        """Alias of :meth:`read_transaction`."""
+        return self.read_transaction()
+
+    def snapshot_read(self) -> ReadTransaction:
+        """Alias of :meth:`read_transaction`."""
+        return self.read_transaction()
+
+    def open_snapshot(self) -> ReadTransaction:
+        """Alias of :meth:`read_transaction`."""
+        return self.read_transaction()
+
+    def snapshot_transaction(self) -> ReadTransaction:
+        """Alias of :meth:`read_transaction`."""
+        return self.read_transaction()
+
+    def _digest_alias_maps(self, hashkeys: Iterable[str], session: Session) -> tuple[dict[str, str], dict[str, str]]:
+        """Return ``(old->canonical, canonical->old)`` alias maps for ``hashkeys``.
+
+        Missing upgrade tables (repository never upgraded) yield empty maps.
+        """
+        requested = set(hashkeys)
+        old_to_new: dict[str, str] = {}
+        new_to_old: dict[str, str] = {}
+        if not requested:
+            return old_to_new, new_to_old
+        try:
+            for chunk in chunk_iterator(requested, size=self._IN_SQL_MAX_LENGTH):
+                stmt = select(
+                    DigestAlias.old_hashkey,
+                    DigestAlias.canonical_hashkey,
+                ).where((DigestAlias.old_hashkey.in_(chunk)) | (DigestAlias.canonical_hashkey.in_(chunk)))
+                for old_key, canonical in session.execute(stmt):
+                    old_to_new[str(old_key)] = str(canonical)
+                    new_to_old[str(canonical)] = str(old_key)
+        except Exception as exc:
+            if 'no such table' in str(exc).lower():
+                return {}, {}
+            raise
+        return old_to_new, new_to_old
+
     def get_object_content(self, hashkey: str) -> bytes:
         """Get the content of an object with a given hash key.
 
@@ -565,23 +831,69 @@ class Container:  # pylint: disable=too-many-public-methods
         last_open_file = None
         lazy_loose_stream: LazyLooseStream | None = None
 
-        # Operate on a set - only return once per required hashkey, even if required more than once
-        hashkeys_set = set(hashkeys)
+        # Materialise the requested keys: the generator must yield results keyed
+        # by the *requested* key (so that e.g. requesting both the legacy SHA-1
+        # and the new SHA-256 key of the same object returns two entries).
+        requested_keys = list(hashkeys)
+        # Operate on a set for the actual lookup work - only return once per
+        # required distinct key, even if required more than once.
+        hashkeys_set = set(requested_keys)
 
-        hashkeys_in_packs: set[str] = set()
+        session = self._get_operation_session()
+
+        # Resolve legacy<->canonical aliases (empty maps on a non-upgraded repo).
+        old_to_new, new_to_old = self._digest_alias_maps(requested_keys, session)
+
+        # The DB/filesystem lookup must consider the requested keys together
+        # with their alias counterparts (the catalog row may live under either
+        # the old or the new key depending on the visible catalog generation).
+        candidate_set: set[str] = set(hashkeys_set)
+        for requested in hashkeys_set:
+            if requested in old_to_new:
+                candidate_set.add(old_to_new[requested])
+            if requested in new_to_old:
+                candidate_set.add(new_to_old[requested])
+
+        def _requested_for_dbkey(dbkey: str) -> list[str]:
+            """Return the distinct requested keys that resolve to a DB row."""
+            mapped: list[str] = []
+            seen: set[str] = set()
+            for requested in requested_keys:
+                resolves = (
+                    requested == dbkey or old_to_new.get(requested) == dbkey or new_to_old.get(requested) == dbkey
+                )
+                if resolves and requested not in seen:
+                    seen.add(requested)
+                    mapped.append(requested)
+            return mapped or [dbkey]
+
+        def _loose_candidate_keys(requested: str) -> list[str]:
+            """Ordered physical loose-file names that may hold a request's bytes."""
+            candidates = [requested]
+            if requested in old_to_new:
+                candidates.append(old_to_new[requested])
+            if requested in new_to_old:
+                candidates.append(new_to_old[requested])
+            result: list[str] = []
+            seen: set[str] = set()
+            for candidate in candidates:
+                if candidate not in seen:
+                    seen.add(candidate)
+                    result.append(candidate)
+            return result
 
         packs = defaultdict(list)
+        row_by_dbkey: dict[str, ObjQueryResults] = {}
         # Currently ordering in the DB (it's ordered across all packs, but this should not be
         # a problem as we then split them by pack). To be checked, performance-wise, if it's better
         # to order in python instead
-        session = self._get_operation_session()
 
         obj_reader: StreamSeekBytesType
 
-        if len(hashkeys_set) <= self._MAX_CHUNK_ITERATE_LENGTH:
+        if len(candidate_set) <= self._MAX_CHUNK_ITERATE_LENGTH:
             # Operate in chunks, due to the SQLite limits
             # (see comment above the definition of self._IN_SQL_MAX_LENGTH)
-            for chunk in chunk_iterator(hashkeys_set, size=self._IN_SQL_MAX_LENGTH):
+            for chunk in chunk_iterator(candidate_set, size=self._IN_SQL_MAX_LENGTH):
                 stmt = select(
                     Obj.pack_id,
                     Obj.hashkey,
@@ -591,9 +903,11 @@ class Container:  # pylint: disable=too-many-public-methods
                     Obj.size,
                 ).where(Obj.hashkey.in_(chunk))
                 for res in session.execute(stmt):
-                    packs[res[0]].append(ObjQueryResults(res[1], res[2], res[3], res[4], res[5]))
+                    row = ObjQueryResults(res[1], res[2], res[3], res[4], res[5])
+                    packs[res[0]].append(row)
+                    row_by_dbkey[res[1]] = row
         else:
-            sorted_hashkeys = sorted(hashkeys_set)
+            sorted_hashkeys = sorted(candidate_set)
             pack_iterator = session.execute(
                 text('SELECT pack_id, hashkey, offset, length, compressed, size FROM db_object ORDER BY hashkey')
             )
@@ -602,11 +916,17 @@ class Container:  # pylint: disable=too-many-public-methods
             for res, where in detect_where_sorted(pack_iterator, sorted_hashkeys, left_key=lambda x: x[1]):
                 if where == Location.BOTH:
                     # If it's in both, it returns the left one, i.e. the full data from the DB
-                    packs[res[0]].append(ObjQueryResults(res[1], res[2], res[3], res[4], res[5]))
+                    row = ObjQueryResults(res[1], res[2], res[3], res[4], res[5])
+                    packs[res[0]].append(row)
+                    row_by_dbkey[res[1]] = row
+
+        # Requested keys already located through a pack index row.
+        db_covered_requested: set[str] = set()
+        for dbkey in row_by_dbkey:
+            db_covered_requested.update(_requested_for_dbkey(dbkey))
 
         for pack_int_id, pack_metadata in packs.items():
             pack_metadata.sort(key=lambda metadata: metadata.offset)
-            hashkeys_in_packs.update(obj.hashkey for obj in pack_metadata)
             pack_path = self._get_pack_path_from_pack_id(str(pack_int_id))
             try:
                 # Open only once per file (if in `with_streams` mode)
@@ -624,80 +944,91 @@ class Container:  # pylint: disable=too-many-public-methods
                         'pack_length': metadata.length,
                     }
 
-                    if with_streams:
-                        assert last_open_file is not None
-                        obj_reader = PackedObjectReader(
-                            fhandle=last_open_file,
-                            offset=metadata.offset,
-                            length=metadata.length,
-                        )
-                        lazy_loose_stream = None
-                        if metadata.compressed:
-                            # I create a LazyLooseStream. It is the
-                            # responsibility of the stream decompresser to open
-                            # the stream if it feels it needs it.
-                            lazy_loose_stream = self.get_lazy_loose_stream(hashkey=metadata.hashkey)
-                            obj_reader = self._get_stream_decompresser()(
-                                obj_reader, lazy_uncompressed_stream=lazy_loose_stream
+                    # One result per requested key that aliases this row (e.g. the
+                    # SHA-1 and SHA-256 keys of the same upgraded object). Each
+                    # requested key gets its own reader over the shared pack handle.
+                    for yielded_hashkey in _requested_for_dbkey(metadata.hashkey):
+                        if with_streams:
+                            assert last_open_file is not None
+                            obj_reader = PackedObjectReader(
+                                fhandle=last_open_file,
+                                offset=metadata.offset,
+                                length=metadata.length,
                             )
-                        yield metadata.hashkey, obj_reader, ObjectMeta(**meta)
-                        # Here I check if the LazyLooseStream that I passed has
-                        # been openeed - if so, I close it so I don't leave
-                        # open file streams around
-                        if lazy_loose_stream is not None and not lazy_loose_stream.closed:
-                            lazy_loose_stream.close_stream()
-                    else:
-                        yield metadata.hashkey, ObjectMeta(**meta)
+                            lazy_loose_stream = None
+                            if metadata.compressed:
+                                # I create a LazyLooseStream. It is the
+                                # responsibility of the stream decompresser to open
+                                # the stream if it feels it needs it.
+                                lazy_loose_stream = self.get_lazy_loose_stream(hashkey=metadata.hashkey)
+                                obj_reader = self._get_stream_decompresser()(
+                                    obj_reader, lazy_uncompressed_stream=lazy_loose_stream
+                                )
+                            yield yielded_hashkey, obj_reader, ObjectMeta(**meta)
+                            # Here I check if the LazyLooseStream that I passed has
+                            # been openeed - if so, I close it so I don't leave
+                            # open file streams around
+                            if lazy_loose_stream is not None and not lazy_loose_stream.closed:
+                                lazy_loose_stream.close_stream()
+                        else:
+                            yield yielded_hashkey, ObjectMeta(**meta)
             finally:
                 if last_open_file is not None:
                     if not last_open_file.closed:
                         last_open_file.close()
 
-        # Collect loose hash keys that are not found
+        # Collect loose requested keys that are not found in the pack index.
         # Reason: a concurrent process might have packed them,
         # in the meantime.
         loose_not_found = set()
-        for loose_hashkey in hashkeys_set.difference(hashkeys_in_packs):
-            obj_path = self._get_loose_path_from_hashkey(hashkey=loose_hashkey)
-            try:
-                if with_streams:
-                    last_open_file = open(  # pylint: disable=consider-using-with
-                        obj_path, mode='rb'
-                    )
-                    # I do not use Pathlib to get the size, in case the file has just
-                    # been deleted by a concurrent writer, but I use the lower-level os.fstat
-                    # on the fileno() of the open file
-                    meta = {
-                        'type': ObjectType.LOOSE,
-                        'size': os.fstat(last_open_file.fileno()).st_size,
-                        'pack_id': None,
-                        'pack_compressed': None,
-                        'pack_offset': None,
-                        'pack_length': None,
-                    }
+        pending_loose = hashkeys_set.difference(db_covered_requested)
+        for loose_requested_key in pending_loose:
+            found_loose = False
+            for candidate_key in _loose_candidate_keys(loose_requested_key):
+                obj_path = self._get_loose_path_from_hashkey(hashkey=candidate_key)
+                loose_handle = None
+                try:
+                    if with_streams:
+                        loose_handle = open(  # pylint: disable=consider-using-with
+                            obj_path, mode='rb'
+                        )
+                        # I do not use Pathlib to get the size, in case the file has just
+                        # been deleted by a concurrent writer, but I use the lower-level os.fstat
+                        # on the fileno() of the open file
+                        meta = {
+                            'type': ObjectType.LOOSE,
+                            'size': os.fstat(loose_handle.fileno()).st_size,
+                            'pack_id': None,
+                            'pack_compressed': None,
+                            'pack_offset': None,
+                            'pack_length': None,
+                        }
 
-                    yield loose_hashkey, last_open_file, ObjectMeta(**meta)
-                else:
-                    # This will also raise a FileNotFoundError if the file does not exist
-                    size = obj_path.stat().st_size
-                    meta = {
-                        'type': ObjectType.LOOSE,
-                        'size': size,
-                        'pack_id': None,
-                        'pack_compressed': None,
-                        'pack_offset': None,
-                        'pack_length': None,
-                    }
+                        yield loose_requested_key, loose_handle, ObjectMeta(**meta)
+                    else:
+                        # This will also raise a FileNotFoundError if the file does not exist
+                        size = obj_path.stat().st_size
+                        meta = {
+                            'type': ObjectType.LOOSE,
+                            'size': size,
+                            'pack_id': None,
+                            'pack_compressed': None,
+                            'pack_offset': None,
+                            'pack_length': None,
+                        }
 
-                    yield loose_hashkey, ObjectMeta(**meta)
-            except FileNotFoundError:
-                loose_not_found.add(loose_hashkey)
-                continue
-            finally:
-                # Close each loose file, if open
-                if last_open_file is not None:
-                    if not last_open_file.closed:
-                        last_open_file.close()
+                        yield loose_requested_key, ObjectMeta(**meta)
+                    found_loose = True
+                    break
+                except FileNotFoundError:
+                    continue
+                finally:
+                    # Close each loose file, if open (the close happens after the
+                    # consumer has finished reading the yielded stream).
+                    if loose_handle is not None and not loose_handle.closed:
+                        loose_handle.close()
+            if not found_loose:
+                loose_not_found.add(loose_requested_key)
 
         # There were some loose objects that were not found
         # Give a final try - if they have been deleted in the meantime
@@ -716,8 +1047,31 @@ class Container:  # pylint: disable=too-many-public-methods
 
             packs = defaultdict(list)
             session = self._get_operation_session()
-            if len(loose_not_found) <= self._MAX_CHUNK_ITERATE_LENGTH:
-                for chunk in chunk_iterator(loose_not_found, size=self._IN_SQL_MAX_LENGTH):
+            # Re-resolve aliases against the refreshed catalog (an upgrade may
+            # have committed while this generator was running).
+            old_to_new, new_to_old = self._digest_alias_maps(loose_not_found, session)
+            retry_candidate_set: set[str] = set(loose_not_found)
+            for requested in loose_not_found:
+                if requested in old_to_new:
+                    retry_candidate_set.add(old_to_new[requested])
+                if requested in new_to_old:
+                    retry_candidate_set.add(new_to_old[requested])
+
+            def _retry_requested_for_dbkey(dbkey: str) -> list[str]:
+                mapped: list[str] = []
+                seen: set[str] = set()
+                for requested in loose_not_found:
+                    resolves = (
+                        requested == dbkey or old_to_new.get(requested) == dbkey or new_to_old.get(requested) == dbkey
+                    )
+                    if resolves and requested not in seen:
+                        seen.add(requested)
+                        mapped.append(requested)
+                return mapped or [dbkey]
+
+            retry_row_by_dbkey: dict[str, ObjQueryResults] = {}
+            if len(retry_candidate_set) <= self._MAX_CHUNK_ITERATE_LENGTH:
+                for chunk in chunk_iterator(retry_candidate_set, size=self._IN_SQL_MAX_LENGTH):
                     stmt = select(
                         Obj.pack_id,
                         Obj.hashkey,
@@ -727,9 +1081,11 @@ class Container:  # pylint: disable=too-many-public-methods
                         Obj.size,
                     ).where(Obj.hashkey.in_(chunk))
                     for res in session.execute(stmt):
-                        packs[res[0]].append(ObjQueryResults(res[1], res[2], res[3], res[4], res[5]))
+                        row = ObjQueryResults(res[1], res[2], res[3], res[4], res[5])
+                        packs[res[0]].append(row)
+                        retry_row_by_dbkey[res[1]] = row
             else:
-                sorted_hashkeys = sorted(loose_not_found)
+                sorted_hashkeys = sorted(retry_candidate_set)
                 pack_iterator = session.execute(
                     text('SELECT pack_id, hashkey, offset, length, compressed, size FROM db_object ORDER BY hashkey')
                 )
@@ -738,16 +1094,18 @@ class Container:  # pylint: disable=too-many-public-methods
                 for res, where in detect_where_sorted(pack_iterator, sorted_hashkeys, left_key=lambda x: x[1]):
                     if where == Location.BOTH:
                         # If it's in both, it returns the left one, i.e. the full data from the DB
-                        packs[res[0]].append(ObjQueryResults(res[1], res[2], res[3], res[4], res[5]))
+                        row = ObjQueryResults(res[1], res[2], res[3], res[4], res[5])
+                        packs[res[0]].append(row)
+                        retry_row_by_dbkey[res[1]] = row
 
             # I will construct here the really missing objects.
-            # I make a copy of the set.
-            really_not_found = loose_not_found.copy()
+            retry_covered: set[str] = set()
+            for dbkey in retry_row_by_dbkey:
+                retry_covered.update(_retry_requested_for_dbkey(dbkey))
+            really_not_found = loose_not_found.difference(retry_covered)
 
             for pack_int_id, pack_metadata in packs.items():
                 pack_metadata.sort(key=lambda metadata: metadata.offset)
-                # I remove those that I found
-                really_not_found.difference_update(obj.hashkey for obj in pack_metadata)
 
                 pack_path = self._get_pack_path_from_pack_id(str(pack_int_id))
                 try:
@@ -765,32 +1123,33 @@ class Container:  # pylint: disable=too-many-public-methods
                             'pack_offset': metadata.offset,
                             'pack_length': metadata.length,
                         }
-                        if with_streams:
-                            assert last_open_file is not None
-                            obj_reader = PackedObjectReader(
-                                fhandle=last_open_file,
-                                offset=metadata.offset,
-                                length=metadata.length,
-                            )
-
-                            lazy_loose_stream = None
-                            if metadata.compressed:
-                                # I create a LazyLooseStream.
-                                # It is the responsibility of the stream decompresser to open the stream if it feels it
-                                # needs it.
-                                lazy_loose_stream = self.get_lazy_loose_stream(hashkey=metadata.hashkey)
-                                obj_reader = self._get_stream_decompresser()(
-                                    obj_reader,
-                                    lazy_uncompressed_stream=lazy_loose_stream,
+                        for yielded_hashkey in _retry_requested_for_dbkey(metadata.hashkey):
+                            if with_streams:
+                                assert last_open_file is not None
+                                obj_reader = PackedObjectReader(
+                                    fhandle=last_open_file,
+                                    offset=metadata.offset,
+                                    length=metadata.length,
                                 )
-                            yield metadata.hashkey, obj_reader, ObjectMeta(**meta)
-                            # Here I check if the LazyLooseStream that I passed has
-                            # been openeed - if so, I close it so I don't leave
-                            # open file streams around
-                            if lazy_loose_stream is not None and not lazy_loose_stream.closed:
-                                lazy_loose_stream.close_stream()
-                        else:
-                            yield metadata.hashkey, ObjectMeta(**meta)
+
+                                lazy_loose_stream = None
+                                if metadata.compressed:
+                                    # I create a LazyLooseStream. It is the
+                                    # responsibility of the stream decompresser to
+                                    # open the stream if it feels it needs it.
+                                    lazy_loose_stream = self.get_lazy_loose_stream(hashkey=metadata.hashkey)
+                                    obj_reader = self._get_stream_decompresser()(
+                                        obj_reader,
+                                        lazy_uncompressed_stream=lazy_loose_stream,
+                                    )
+                                yield yielded_hashkey, obj_reader, ObjectMeta(**meta)
+                                # Here I check if the LazyLooseStream that I passed has
+                                # been openeed - if so, I close it so I don't leave
+                                # open file streams around
+                                if lazy_loose_stream is not None and not lazy_loose_stream.closed:
+                                    lazy_loose_stream.close_stream()
+                            else:
+                                yield yielded_hashkey, ObjectMeta(**meta)
                 finally:
                     if last_open_file is not None:
                         if not last_open_file.closed:
@@ -981,7 +1340,7 @@ class Container:  # pylint: disable=too-many-public-methods
             loose_folder=self._get_loose_folder(),
             loose_prefix_len=self.loose_prefix_len,
             duplicates_folder=self._get_duplicates_folder(),
-            hash_type=self.hash_type,
+            hash_type=self.get_effective_hash_type(),
         )
 
     def add_object(self, content: bytes) -> str:
@@ -1110,17 +1469,51 @@ class Container:  # pylint: disable=too-many-public-methods
         """
         assert self._is_valid_pack_id(pack_id, allow_repack_pack=allow_repack_pack)
 
-        # Open file in exclusive mode
+        # The lock is a lock file plus an advisory fcntl.flock on it (on POSIX).
+        # The exclusive create of the lock file used to be the only
+        # mutual-exclusion mechanism, but a process killed with SIGKILL would
+        # leave the lock file behind and block every future pack.  flock is
+        # released by the kernel when the process (or its open file
+        # description) dies, so a stale lock file can be re-acquired by the
+        # next packer; a live packer still holds the flock and causes LOCK_NB
+        # to fail.
         lock_file = self._get_pack_folder() / f'{pack_id}.lock'
         pack_file = self._get_pack_path_from_pack_id(pack_id, allow_repack_pack=allow_repack_pack)
-        try:
-            with open(lock_file, 'x'):
-                with open(pack_file, 'ab') as pack_handle:
-                    yield pack_handle
-        finally:
-            # Release resource (I check if it exists in case there was an exception)
-            if lock_file.exists():
-                os.remove(lock_file)
+
+        if fcntl is not None:
+            lock_fd = os.open(lock_file, os.O_RDWR | os.O_CREAT, 0o644)
+            try:
+                try:
+                    fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    os.close(lock_fd)
+                    raise ModificationNotAllowed(f'Pack {pack_id} is already locked by another process') from exc
+                try:
+                    with open(pack_file, 'ab') as pack_handle:
+                        yield pack_handle
+                finally:
+                    try:
+                        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+                    except OSError:
+                        pass
+            finally:
+                os.close(lock_fd)
+                # Remove the lock file best-effort. If another process raced and
+                # recreated/opened it, unlinking the directory entry is harmless:
+                # their flock is on the unlinked inode and they still finish their
+                # critical section; the next caller creates a fresh lock file.
+                try:
+                    os.remove(lock_file)
+                except FileNotFoundError:
+                    pass
+        else:  # pragma: no cover - Windows fallback
+            try:
+                with open(lock_file, 'x'):
+                    with open(pack_file, 'ab') as pack_handle:
+                        yield pack_handle
+            finally:
+                if lock_file.exists():
+                    os.remove(lock_file)
 
     def _list_loose(self) -> Iterator[str]:
         """Iterate over loose objects.
@@ -1157,19 +1550,26 @@ class Container:  # pylint: disable=too-many-public-methods
             if self._is_valid_pack_id(fname):
                 yield fname
 
-    def list_all_objects(self) -> Iterator[str]:
-        """Iterate of all object hashkeys.
+    def _get_digest_active_state(self, session: Session | None = None) -> str | None:
+        """Return the committed active digest from ``digest_state`` or None.
 
-        This function might be slow if there are many loose objects!
-        Use only if needed.
+        Returns None when the upgrade state table does not exist or has no
+        committed ``active_hash_type`` row (i.e. a repository that has never
+        completed a digest upgrade).
         """
-        yield_per_size = 1000
+        sess = session if session is not None else self._get_operation_session()
+        try:
+            row = sess.execute(select(DigestState.value).where(DigestState.key == 'active_hash_type')).first()
+        except Exception as exc:
+            if 'no such table' in str(exc).lower():
+                return None
+            raise
+        return str(row[0]) if row is not None else None
 
+    def _list_legacy_objects(self, session: Session, yield_per_size: int) -> Iterator[str]:
+        """Original listing behaviour: all index keys plus unindexed loose keys."""
         # We get all objects that are loose, create a set
         loose_objects = set(self._list_loose())
-
-        # Let us initialise a session
-        session = self._get_operation_session()
 
         # This variable stored the last PK that we saw. We are assuming that PKs are always positive integers.
         # NOTE: We don't use limit+offset, but a filter on the last PK being > than the last PK seen.
@@ -1194,6 +1594,69 @@ class Container:  # pylint: disable=too-many-public-methods
         # What is left are the loose objects that are not in the packs
         for hashkey in loose_objects:
             yield hashkey
+
+    def _list_canonical_objects(self, session: Session, yield_per_size: int) -> Iterator[str]:
+        """List exactly one canonical (new-digest) key per object after upgrade.
+
+        Index rows already carry the canonical key.  Loose files still stored
+        under a legacy name (the upgrade never renames physical files) are
+        translated through ``digest_alias``; legacy loose copies of packed
+        objects are deduplicated against the indexed canonical key.
+        """
+        old_to_new: dict[str, str] = {}
+        try:
+            for old_key, canonical in session.execute(select(DigestAlias.old_hashkey, DigestAlias.canonical_hashkey)):
+                old_to_new[str(old_key)] = str(canonical)
+        except Exception as exc:
+            if 'no such table' not in str(exc).lower():
+                raise
+
+        loose_objects = set(self._list_loose())
+        yielded: set[str] = set()
+
+        last_pk = -1
+        while True:
+            stmt = select(Obj.id, Obj.hashkey).where(Obj.id > last_pk).order_by(Obj.id).limit(yield_per_size)
+            results_chunk = session.execute(stmt).all()
+
+            for _, hashkey in results_chunk:
+                canonical_key = str(hashkey)
+                loose_objects.difference_update((canonical_key,))
+                if canonical_key not in yielded:
+                    yielded.add(canonical_key)
+                    yield canonical_key
+
+            if not results_chunk:
+                break
+            last_pk = results_chunk[-1][0]
+
+        # Remaining loose files are not indexed: translate legacy names to the
+        # canonical digest and yield each canonical key only once.
+        for loose_key in loose_objects:
+            canonical_key = old_to_new.get(loose_key, loose_key)
+            if canonical_key in yielded:
+                continue
+            yielded.add(canonical_key)
+            yield canonical_key
+
+    def list_all_objects(self) -> Iterator[str]:
+        """Iterate over all object hashkeys.
+
+        Before a digest upgrade this yields the legacy (e.g. SHA-1) keys, one
+        per object.  After a completed upgrade it yields each object exactly
+        once under its canonical (SHA-256) key; legacy keys remain usable for
+        reads via the alias table but are not listed.
+
+        This function might be slow if there are many loose objects!
+        Use only if needed.
+        """
+        yield_per_size = 1000
+        session = self._get_operation_session()
+        active_digest = self._get_digest_active_state(session)
+        if active_digest == _UPGRADE_TARGET_HASH_TYPE:
+            yield from self._list_canonical_objects(session, yield_per_size)
+        else:
+            yield from self._list_legacy_objects(session, yield_per_size)
 
     def _write_data_to_packfile(
         self,
@@ -1294,7 +1757,7 @@ class Container:  # pylint: disable=too-many-public-methods
         :param clean_loose_per_pack: if True, the loose files that went into a `pack` are deleted immediately after this
             `pack` is created.
         """
-        hash_type = self.hash_type if validate_objects else None
+        hash_type = self.get_effective_hash_type() if validate_objects else None
 
         compress_mode: CompressMode
         # For backwards-compatibility, convert boolean to CompressMode
@@ -1602,6 +2065,9 @@ class Container:  # pylint: disable=too-many-public-methods
         working_stream_list: list[StreamSeekBytesType | LazyOpener] = list(stream_list[::-1])
         pack_int_id = self._get_pack_id_to_write_to()
         session = self._get_operation_session()
+        # Use the persisted/upgrade-aware digest so writes stay consistent with
+        # a repository whose digest was (or is being) upgraded.
+        write_hash_type = self.get_effective_hash_type()
 
         if no_holes:
             if callback:
@@ -1714,7 +2180,7 @@ class Container:  # pylint: disable=too-many-public-methods
                             (
                                 obj_dict['hashkey'],
                                 obj_dict['size'],
-                            ) = compute_hash_and_size(stream, hash_type=self.hash_type)
+                            ) = compute_hash_and_size(stream, hash_type=write_hash_type)
                             if obj_dict['hashkey'] in known_packed_hashkeys:
                                 # I recomputed the hashkey and this was already there: I don't try to write on disk,
                                 # but I just continue.
@@ -1734,7 +2200,7 @@ class Container:  # pylint: disable=too-many-public-methods
                             pack_handle=pack_handle,
                             read_handle=stream,
                             compress=compress,
-                            hash_type=self.hash_type,
+                            hash_type=write_hash_type,
                         )
                     obj_dict['length'] = pack_handle.tell() - obj_dict['offset']
                     # Here, we have appended the object to the pack file.
@@ -1974,7 +2440,7 @@ class Container:  # pylint: disable=too-many-public-methods
         for reference_obj_hashkey in duplicates_mapping:
             try:
                 with self.get_object_stream(reference_obj_hashkey) as stream:
-                    computed_hash, _ = compute_hash_and_size(stream, self.hash_type)
+                    computed_hash, _ = compute_hash_and_size(stream, self.get_effective_hash_type())
             except NotExistent:
                 # pylint: disable=raise-missing-from
                 # The object is not in the repository. It has probably been deleted and for some
@@ -1998,7 +2464,7 @@ class Container:  # pylint: disable=too-many-public-methods
                 good_duplicate = None
                 for duplicate in duplicates_mapping[reference_obj_hashkey]:
                     with open(self._get_duplicates_folder() / duplicate, 'rb') as fhandle:
-                        computed_hash, _ = compute_hash_and_size(fhandle, self.hash_type)
+                        computed_hash, _ = compute_hash_and_size(fhandle, self.get_effective_hash_type())
                     if computed_hash == reference_obj_hashkey:
                         # We found a duplicate that has the correct hash key: let's put it in place
                         good_duplicate = duplicate

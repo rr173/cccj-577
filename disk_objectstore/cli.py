@@ -139,6 +139,77 @@ def validate(dostore: ContainerContext, verbose: bool):
         sys.exit(1)
 
 
+@main.command('upgrade')
+@click.option(
+    '--target-hash-type',
+    '--hash-type',
+    'target_hash_type',
+    default='sha256',
+    show_default=True,
+    help='Digest algorithm to upgrade the repository keys to.',
+)
+@click.option(
+    '--source-hash-type',
+    default='sha1',
+    show_default=True,
+    help='Legacy digest algorithm currently used by the repository.',
+)
+@click.option(
+    '--recover-only',
+    is_flag=True,
+    default=False,
+    help='Only run crash recovery for an interrupted upgrade, do not start a new one.',
+)
+@pass_dostore
+def upgrade(dostore: ContainerContext, target_hash_type: str, source_hash_type: str, recover_only: bool):
+    """Upgrade the repository digest in place (e.g. SHA-1 -> SHA-256).
+
+    The original keys keep working as permanent aliases of the new canonical
+    keys.  The operation is safe to run while other processes read, write or
+    pack the repository, and it is crash-recoverable: running it again after
+    an abnormal exit resumes or settles the upgrade.
+    """
+    with dostore.container as container:
+        if recover_only:
+            report = container.recover_upgrade()
+            click.echo(
+                f'Recovery status: {report.status} '
+                f'(wal records: {report.wal_records}, torn tail: {report.wal_tail_truncated}, '
+                f'stale locks removed: {len(report.stale_locks_removed)}, '
+                f'pack tails repaired: {report.pack_tails_repaired})'
+            )
+            return
+
+        def _callback(action, value):
+            if action == 'init':
+                total = (value or {}).get('total', '?')
+                click.echo(f'Upgrade started: {value.get("description", "")} ({total} objects)')
+            elif action == 'update' and value:
+                # Progress is byte-count based; print sparingly is handled by tqdm-less CLI.
+                pass
+            elif action == 'close':
+                click.echo('Upgrade finished.')
+
+        result = container.upgrade_hash_type(
+            target_hash_type=target_hash_type,
+            source_hash_type=source_hash_type,
+            callback=_callback,
+        )
+        click.echo(
+            f'Upgraded {len(result)} object key(s) to {target_hash_type} '
+            f'(already_upgraded={result.already_upgraded}, commit={result.committed})'
+        )
+        for old_key, new_key in list(result.items())[:20]:
+            click.echo(f'{old_key} -> {new_key}')
+        if len(result) > 20:
+            click.echo(f'... and {len(result) - 20} more mapping(s)')
+
+
+# Additional command names for the same upgrade entry point.
+main.add_command(upgrade, name='migrate')
+main.add_command(upgrade, name='upgrade-hash-type')
+
+
 @main.command('add-files')
 @click.argument('files', nargs=-1, type=click.Path(exists=True))
 @pass_dostore
