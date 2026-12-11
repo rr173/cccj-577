@@ -1,0 +1,12 @@
+*~
+*.pyc
+__pycache__
+.DS_Store
+disk_objectstore.egg-info
+
+.vscode
+
+htmlcov
+.coverage
+.tox/
+dostore/
