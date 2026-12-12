@@ -98,4 +98,5 @@ and does not require a server running.
    pages/cli_usage
    pages/packing
    pages/backup
+   pages/reclamation
    pages/design

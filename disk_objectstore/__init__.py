@@ -16,6 +16,12 @@ from .digest_upgrade import (
     upgrade_container,
     upgrade_repository,
 )
+from .reclaim import (
+    ReclamationManager,
+    ReclaimResult,
+    SnapshotReadTransaction,
+    open_snapshot,
+)
 
 LOGGER = logging.getLogger(__name__)
 
@@ -25,10 +31,14 @@ __all__ = (
     'DigestUpgrade',
     'ObjectType',
     'ReadTransaction',
+    'ReclamationManager',
+    'ReclaimResult',
     'RecoveryReport',
+    'SnapshotReadTransaction',
     'UpgradeError',
     'UpgradeResult',
     'open_read_transaction',
+    'open_snapshot',
     'upgrade_container',
     'upgrade_repository',
 )

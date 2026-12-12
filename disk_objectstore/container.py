@@ -252,6 +252,28 @@ class Container:  # pylint: disable=too-many-public-methods
         :param pack_id: the pack ID.
         :param pack_id: Whether to allow the repack pack id
         """
+        # Reclamation generation/retention packs use negative ids in dedicated
+        # sub-directories of the ``reclaim`` folder (see disk_objectstore.reclaim).
+        try:
+            numeric_id = int(pack_id)
+        except (TypeError, ValueError):
+            numeric_id = None
+        if numeric_id is not None and numeric_id < 0 and numeric_id != self._REPACK_PACK_ID:
+            from .reclaim import (
+                GENERATION_DIRNAME,
+                RECLAIM_DIRNAME,
+                RETENTION_DIRNAME,
+                _GENERATION_PACK_ID_FLOOR,
+                _GENERATION_PACK_ID_START,
+            )
+
+            sub = (
+                GENERATION_DIRNAME
+                if _GENERATION_PACK_ID_FLOOR <= numeric_id <= _GENERATION_PACK_ID_START
+                else RETENTION_DIRNAME
+            )
+            return self._folder / RECLAIM_DIRNAME / sub / str(numeric_id)
+
         pack_id = str(pack_id)
         assert self._is_valid_pack_id(pack_id, allow_repack_pack=allow_repack_pack), f'Invalid pack ID {pack_id}'
         return self._get_pack_folder() / pack_id
@@ -697,6 +719,41 @@ class Container:  # pylint: disable=too-many-public-methods
     def snapshot_transaction(self) -> ReadTransaction:
         """Alias of :meth:`read_transaction`."""
         return self.read_transaction()
+
+    # ------------------------------------------------- in-service reclamation
+    def reclamation_manager(self):
+        """Return a :class:`~disk_objectstore.reclaim.ReclamationManager`.
+
+        The manager provides in-service (non-exclusive) batch deletion and
+        disk-space reclamation for repositories that completed the SHA-256
+        digest upgrade, together with registered snapshot read transactions
+        whose pinned objects survive an online pack rebuild.
+        """
+        from .reclaim import ReclamationManager
+
+        return ReclamationManager(self)
+
+    def delete_objects_batch(self, keys: list[str]) -> list[str]:
+        """In-service atomic batch deletion; see
+        :meth:`disk_objectstore.reclaim.ReclamationManager.delete_objects`.
+
+        Accepts canonical SHA-256 keys and still-valid legacy keys; duplicate
+        keys for one object delete it once and unknown keys are ignored.
+        Returns the canonical keys that were actually deleted.
+        """
+        return self.reclamation_manager().delete_objects(keys)
+
+    def reclaim_space(self, **kwargs):
+        """Rebuild packs in service and release disk blocks; see
+        :meth:`disk_objectstore.reclaim.ReclamationManager.reclaim_space`.
+        """
+        return self.reclamation_manager().reclaim_space(**kwargs)
+
+    def registered_snapshot(self):
+        """Open a registered snapshot read transaction for online reclamation;
+        see :class:`disk_objectstore.reclaim.SnapshotReadTransaction`.
+        """
+        return self.reclamation_manager().open_snapshot()
 
     def _digest_alias_maps(self, hashkeys: Iterable[str], session: Session) -> tuple[dict[str, str], dict[str, str]]:
         """Return ``(old->canonical, canonical->old)`` alias maps for ``hashkeys``.

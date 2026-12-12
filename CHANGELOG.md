@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- Add in-service batch deletion and space reclamation for SHA-256-upgraded
+  repositories (`disk_objectstore.reclaim.ReclamationManager`, with the
+  `Container.delete_objects_batch`, `Container.reclaim_space` and
+  `Container.registered_snapshot` convenience methods). Batches accept
+  canonical and legacy keys, apply atomically, run while read transactions
+  stay open, retain pinned objects in dedicated retention packs, and recover
+  safely from a crash at any durability point.
+
 ## v1.5.0 (26 February 2026)
 
 - Add no-op `close()` and `flush()` methods to `PackedObjectReader`, `CallbackStreamWrapper`, and `ZlibLikeBaseStreamDecompresser` [\[8caa2ec\]](https://github.com/aiidateam/disk-objectstore/commit/8caa2ec)
