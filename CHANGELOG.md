@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Add `disk_objectstore.repair`: a binary repair set for eight packs.  Sealing
+  validates every object of the selected packs against the index and writes a
+  checksummed manifest, per-segment SHA-256 digests, two Cauchy Reed-Solomon
+  parity chunks per 64 KiB segment number, DEFLATE restart points with minimal
+  decompression windows, and a small credential.  `RepairSetReader` locates
+  damaged/missing packs and segments from the surviving data only, rebuilds the
+  eight packs byte-identically, and serves arbitrary half-open ranges of the
+  original objects through a byte-range source (bounded cold-start cost even
+  when the target pack and one further pack are lost).
+
 - Add in-service batch deletion and space reclamation for SHA-256-upgraded
   repositories (`disk_objectstore.reclaim.ReclamationManager`, with the
   `Container.delete_objects_batch`, `Container.reclaim_space` and

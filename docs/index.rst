@@ -77,6 +77,20 @@ and does not require a server running.
 
    ----------------------------------------------
 
+   :fa:`shield-alt,mr-1` **Repair sets**
+
+   Protect eight packs against corruption, truncation and loss, and sample
+   object ranges without the original site.
+
+   +++++++++++++++++++++++++++++++++++++++++++++
+
+   .. link-button:: pages/repair
+      :type: ref
+      :text: To the repair-set guide
+      :classes: btn-outline-primary btn-block stretched-link
+
+   ----------------------------------------------
+
    :fa:`cogs,mr-1` **Design**
 
    Background information on the design of the package.
@@ -99,4 +113,5 @@ and does not require a server running.
    pages/packing
    pages/backup
    pages/reclamation
+   pages/repair
    pages/design
